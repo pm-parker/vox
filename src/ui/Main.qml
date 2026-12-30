@@ -51,6 +51,29 @@ ApplicationWindow {
     // Interface-language card is in frame (bottom-relative, never overshoots).
     onScrollToLanguageChanged: if (scrollToLanguage) settingsScroll.contentY = Math.max(0, settingsScroll.contentHeight - settingsScroll.height - 480)
 
+    // Speech engine family of the selected model ("tinyasr" | "sense-voice"
+    // | ...). Drives which models the picker lists and whether the language
+    // tabs show. The binary may be built without tinyasr, so hasTinyasr
+    // guards the engine toggle instead of assuming the catalog has it.
+    readonly property bool hasTinyasr: Speech.models.some(function (m) { return m.kind === "tinyasr" })
+    readonly property string speechEngine: {
+        const entry = Speech.models.find(function (m) { return m.id === Speech.model })
+        return entry ? entry.kind : "sense-voice"
+    }
+    readonly property int selectedModelBytes: {
+        const entry = Speech.models.find(function (m) { return m.id === Speech.model })
+        return entry && entry.bytes > 0 ? entry.bytes : 0
+    }
+    // Switch engine family: pick the first model of that kind, preferring an
+    // installed one so the switch lands on something usable.
+    function pickEngine(kind) {
+        const candidates = Speech.models.filter(function (m) { return m.kind === kind })
+        if (candidates.length === 0)
+            return
+        const installed = candidates.find(function (m) { return m.installed })
+        Speech.model = (installed ? installed : candidates[0]).id
+    }
+
     component PillButton: Button {
         id: pill
         focusPolicy: Qt.NoFocus
@@ -655,9 +678,15 @@ ApplicationWindow {
 
                     Card {
                         title: qsTr("Recognition")
+                        // Language tabs only apply to the sherpa-onnx engines
+                        // (SenseVoice auto-detects among these; Paraformer /
+                        // Zipformer are fixed-language). A tinyasr model is
+                        // monolingual — its language is the model choice —
+                        // so the row hides rather than showing a no-op.
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 7
+                            visible: root.speechEngine !== "tinyasr"
                             Label {
                                 text: qsTr("Language")
                                 color: root.fg
@@ -673,6 +702,14 @@ ApplicationWindow {
                                     onClicked: Settings.language = modelData
                                 }
                             }
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            visible: root.speechEngine === "tinyasr"
+                            text: qsTr("Language follows the selected TinyASR model (below).")
+                            color: root.dim
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
                         }
                         SwitchRow {
                             Layout.fillWidth: true
@@ -837,14 +874,16 @@ ApplicationWindow {
                             id: modelBox
                             Layout.fillWidth: true
                             enabled: Speech.phase !== "downloading" && Speech.phase !== "extracting"
-                            model: Speech.models
+                            // Only the models of the selected engine are listed;
+                            // the engine toggle above picks which family.
+                            model: Speech.models.filter(function (m) { return m.kind === root.speechEngine })
                             textRole: "name"
                             currentIndex: {
-                                const ids = Speech.models.map(function (m) { return m.id })
+                                const ids = modelBox.model.map(function (m) { return m.id })
                                 const i = ids.indexOf(Speech.model)
                                 return i >= 0 ? i : 0
                             }
-                            onActivated: (index) => Speech.model = Speech.models[index].id
+                            onActivated: (index) => Speech.model = modelBox.model[index].id
                             background: Rectangle {
                                 implicitHeight: 30
                                 radius: root.rad
@@ -908,6 +947,29 @@ ApplicationWindow {
                             font.pixelSize: 10
                             wrapMode: Text.WordWrap
                         }
+                        // Engine family picker: TinyASR (in-process, 35 MB per
+                        // language, built-in VAD/LID) vs the sherpa-onnx
+                        // models (SenseVoice & co, larger, multi-language).
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 7
+                            visible: root.hasTinyasr
+                            Label {
+                                text: qsTr("Engine")
+                                color: root.fg
+                                font.pixelSize: 12
+                                Layout.fillWidth: true
+                            }
+                            Repeater {
+                                model: ["tinyasr", "sense-voice"]
+                                Tab {
+                                    required property string modelData
+                                    text: modelData === "tinyasr" ? "TinyASR" : "SenseVoice"
+                                    active: root.speechEngine === modelData
+                                    onClicked: root.pickEngine(modelData)
+                                }
+                            }
+                        }
                         ProgressBar {
                             Layout.fillWidth: true
                             visible: Speech.phase === "downloading"
@@ -927,7 +989,8 @@ ApplicationWindow {
                             spacing: 7
                             visible: Speech.phase !== "ready" && Speech.phase !== "downloading" && Speech.phase !== "extracting"
                             PillButton {
-                                text: Speech.phase === "error" ? qsTr("Retry download") : qsTr("Download model (~230 MB, once)")
+                                text: Speech.phase === "error" ? qsTr("Retry download")
+                                      : qsTr("Download model (~%1 MB, once)").arg(root.selectedModelBytes > 0 ? Math.round(root.selectedModelBytes / 1000000) : 230)
                                 onClicked: Speech.install()
                             }
                             Item { Layout.fillWidth: true }

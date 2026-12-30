@@ -1,5 +1,6 @@
 #include "store.h"
 
+#include "modelids.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -108,7 +109,7 @@ QString Store::microphone() const { return m_settings.value("microphone", "").to
 
 void Store::setMicrophone(const QString &source) { setSetting("microphone", source); }
 
-QString Store::model() const { return m_settings.value("model", "sense-voice").toString(); }
+QString Store::model() const { return m_settings.value("model", VOX_DEFAULT_MODEL).toString(); }
 
 void Store::setModel(const QString &model) { setSetting("model", model); }
 

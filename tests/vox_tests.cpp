@@ -35,6 +35,19 @@ private slots:
         QVERIFY(!reopened.autoStop());
     }
 
+    // A fresh install starts on tinyasr (the catalog's first entry), not
+    // SenseVoice. The engine resolves an unknown id to its first entry, so
+    // a sherpa-only binary that never heard of tinyasr still lands safely.
+    void storeDefaultsToTinyasrModel()
+    {
+        QTemporaryDir dir;
+        Store store(dir.path());
+        QCOMPARE(store.model(), QStringLiteral(VOX_DEFAULT_MODEL));
+        QCOMPARE(store.model(), QStringLiteral("tinyasr-zh"));
+        store.setModel("sense-voice");
+        QCOMPARE(store.model(), QStringLiteral("sense-voice"));
+    }
+
     void storeAppliesDictionaryLongestFirst()
     {
         QTemporaryDir dir;
@@ -269,6 +282,158 @@ private slots:
         store.addWord("瑞克节点", "React Node.js");
         QCOMPARE(TextPipeline::process(QStringLiteral("说说瑞克节点吧"), store),
                  QStringLiteral("说说React Node.js吧"));
+    }
+
+    // tinyasr emits one JSON array per next(); segments carry "join": true
+    // when they continue the previous one with no gap (every CJK character,
+    // or a word glued to the last). Without the flag a space separates them —
+    // but never before punctuation, and never doubled.
+    void tinyasrJoinsTextsByJoinFlag()
+    {
+        // English: no join flags -> words separated by single spaces.
+        QCOMPARE(TinyasrEngine::joinTexts({QStringLiteral(
+            R"([{"text":"Ask","start":0.08},{"text":"not","start":0.48},{"text":"what","start":0.64},)"
+            R"({"text":"your","start":0.8},{"text":"country","start":1.12},{"text":"can","start":1.36},)"
+            R"({"text":"do","start":1.52},{"text":"for","start":1.68},{"text":"you.","start":1.84}])")}),
+                 QStringLiteral("Ask not what your country can do for you."));
+        // Chinese: every segment after the first is join=true -> no spaces.
+        QCOMPARE(TinyasrEngine::joinTexts({QStringLiteral(
+            R"([{"text":"不","start":0},{"text":"要","start":0.16,"join":true},{"text":"问","start":0.32,"join":true}])")}),
+                 QStringLiteral("不要问"));
+        // A later chunk continues the same sentence without a space; an
+        // explicit flag is still what decides, not the chunk boundary.
+        QCOMPARE(TinyasrEngine::joinTexts({QStringLiteral(R"([{"text":"你好"}])"),
+                                          QStringLiteral(R"([{"text":"世界","join":true}])")}),
+                 QStringLiteral("你好世界"));
+        QCOMPARE(TinyasrEngine::joinTexts({QStringLiteral(R"([{"text":"Hello"}])"),
+                                          QStringLiteral(R"([{"text":"world"}])")}),
+                 QStringLiteral("Hello world"));
+        // Punctuation attaches to the previous word; a stray leading space
+        // in the segment is not doubled. Empty text, empty arrays and a
+        // malformed chunk are all skipped, never fatal.
+        QCOMPARE(TinyasrEngine::joinTexts({QStringLiteral(R"([{"text":"Hi"},{"text":"there"},{"text":"..."}])")}),
+                 QStringLiteral("Hi there..."));
+        QCOMPARE(TinyasrEngine::joinTexts({QStringLiteral(R"([{"text":"a"},{"text":" b"}])")}),
+                 QStringLiteral("a b"));
+        QCOMPARE(TinyasrEngine::joinTexts({QStringLiteral(R"([{"text":""},{"text":" x "}])"), QStringLiteral("[]"),
+                                          QStringLiteral("not json")}),
+                 QStringLiteral("x"));
+        QCOMPARE(TinyasrEngine::joinTexts({}), QString());
+    }
+
+    // The user's pick resolves against what is actually installed: a direct
+    // code wins if installed, a catalog id maps to its language, detection
+    // is honoured only when its language is installed, else the first
+    // installed package — and nothing installed resolves to nothing.
+    void tinyasrResolvesLanguage()
+    {
+        const QStringList installed = {"en", "zh", "ja"};
+        QCOMPARE(TinyasrEngine::resolveLanguage("zh", "", installed), QStringLiteral("zh"));
+        QCOMPARE(TinyasrEngine::resolveLanguage("ZH", "", installed), QStringLiteral("zh"));
+        QCOMPARE(TinyasrEngine::resolveLanguage("tinyasr-ja", "", installed), QStringLiteral("ja"));
+        QCOMPARE(TinyasrEngine::resolveLanguage("auto", "zh", installed), QStringLiteral("zh"));
+        // Detected a language the user has no package for: fall back, never fail.
+        QCOMPARE(TinyasrEngine::resolveLanguage("auto", "ko", installed), QStringLiteral("en"));
+        // Requested but not installed: fall through to detection.
+        QCOMPARE(TinyasrEngine::resolveLanguage("ko", "ja", installed), QStringLiteral("ja"));
+        QCOMPARE(TinyasrEngine::resolveLanguage("auto", "", installed), QStringLiteral("en"));
+        QCOMPARE(TinyasrEngine::resolveLanguage("auto", "zh", {}), QString());
+    }
+
+    // readWav accepts exactly what Recorder writes (16 kHz, mono, s16) and
+    // rejects anything else with a reason, scaling samples to [-1, 1).
+    void tinyasrReadsWav()
+    {
+        QTemporaryDir dir;
+        auto makeWav = [](quint32 sampleRate, quint16 channels, quint16 bits, const QByteArray &samples) {
+            QByteArray b;
+            auto put32 = [&b](quint32 v) { for (int i = 0; i < 4; ++i) b.append(char((v >> (8 * i)) & 0xff)); };
+            auto put16 = [&b](quint16 v) { b.append(char(v & 0xff)); b.append(char(v >> 8)); };
+            b.append("RIFF");
+            put32(quint32(36 + samples.size()));
+            b.append("WAVEfmt ");
+            put32(16);
+            put16(1);
+            put16(channels);
+            put32(sampleRate);
+            put32(sampleRate * channels * bits / 8);
+            put16(quint16(channels * bits / 8));
+            put16(bits);
+            b.append("data");
+            put32(quint32(samples.size()));
+            b.append(samples);
+            return b;
+        };
+        bool ok = false;
+        QString error;
+
+        const QString good = dir.filePath(QStringLiteral("good.wav"));
+        // Two s16 samples: 0 and +16384 (half-scale) -> 0.0 and 0.5.
+        write(good, makeWav(16000, 1, 16, QByteArray::fromHex("0000004000")));
+        QVector<float> pcm = TinyasrEngine::readWav(good, &ok, &error);
+        QVERIFY2(ok, qPrintable(error));
+        QCOMPARE(pcm.size(), 2);
+        QCOMPARE(pcm[0], 0.0f);
+        QCOMPARE(pcm[1], 0.5f);
+
+        const QString wrongRate = dir.filePath(QStringLiteral("44k.wav"));
+        write(wrongRate, makeWav(44100, 1, 16, QByteArray::fromHex("0000")));
+        pcm = TinyasrEngine::readWav(wrongRate, &ok, &error);
+        QVERIFY(!ok);
+        QVERIFY2(error.contains("44100"), qPrintable(error));
+
+        const QString stereo = dir.filePath(QStringLiteral("stereo.wav"));
+        write(stereo, makeWav(16000, 2, 16, QByteArray::fromHex("00000000")));
+        pcm = TinyasrEngine::readWav(stereo, &ok, &error);
+        QVERIFY(!ok);
+        QVERIFY(pcm.isEmpty());
+        QVERIFY2(error.contains("2 ch"), qPrintable(error));
+
+        const QString notWav = dir.filePath(QStringLiteral("x.wav"));
+        write(notWav, QByteArray("OggSxxxx"));
+        ok = true;
+        TinyasrEngine::readWav(notWav, &ok, &error);
+        QVERIFY(!ok);
+        QVERIFY2(error.contains("RIFF"), qPrintable(error));
+    }
+
+    // The catalog is the single source of truth for both the engine picker
+    // and the download URLs: ids are stable, languages are unique, and the
+    // URL names the .tzf.gz the HF repo actually serves (GET-verified).
+    void tinyasrCatalogIsConsistent()
+    {
+        const QVector<TinyasrEngine::Spec> &specs = TinyasrEngine::catalogSpecs();
+        QVERIFY(specs.size() >= 5);
+        QStringList langs;
+        for (const TinyasrEngine::Spec &s : specs) {
+            QCOMPARE(s.id, QStringLiteral("tinyasr-") + s.lang);
+            QVERIFY(!s.file.isEmpty());
+            QVERIFY2(s.archiveUrl.endsWith(QStringLiteral("/models/%1.tzf.gz").arg(s.file)),
+                     qPrintable(s.archiveUrl));
+            QVERIFY(s.bytes > 1'000'000);
+            QVERIFY(!s.detail.isEmpty());
+            QVERIFY(!langs.contains(s.lang));
+            langs << s.lang;
+        }
+        QVERIFY(langs.contains("zh") && langs.contains("en"));
+        QCOMPARE(TinyasrEngine::specById("tinyasr-zh")->lang, QStringLiteral("zh"));
+        // The default model id must name a real catalog entry in this build.
+        QVERIFY(TinyasrEngine::specById(QString::fromLatin1(VOX_DEFAULT_MODEL)));
+        QCOMPARE(TinyasrEngine::specByLang("en")->id, QStringLiteral("tinyasr-en"));
+        QVERIFY(!TinyasrEngine::specById("nope"));
+        // English only ships as a 3-language bundle; the recognizer language
+        // stays "en" while the file (and download URL) use the bundle stem.
+        const TinyasrEngine::Spec *en = TinyasrEngine::specByLang("en");
+        QCOMPARE(en->file, QStringLiteral("en-ru-uk"));
+        QVERIFY(en->archiveUrl.endsWith(QStringLiteral("/models/en-ru-uk.tzf.gz")));
+        QCOMPARE(en->bytes, 33'400'935);
+        // Packages live flat under <models>/tinyasr/<file>, shared files included.
+        QCOMPARE(TinyasrEngine::packagePath(QStringLiteral("/m"), QStringLiteral("zh.tzf")),
+                 QStringLiteral("/m/tinyasr/zh.tzf"));
+        QCOMPARE(TinyasrEngine::packagePath(QStringLiteral("/m"), *en),
+                 QStringLiteral("/m/tinyasr/en-ru-uk.tzf"));
+        QCOMPARE(TinyasrEngine::vadSpec().fileName, QStringLiteral("silero_vad.onnx"));
+        QCOMPARE(TinyasrEngine::lidSpec().fileName, QStringLiteral("tinylid.bin"));
     }
 
 private:

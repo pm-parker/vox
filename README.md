@@ -76,6 +76,7 @@ works from the first launch.
 ```
      Alt_R held                    audio                    text
   keybind ──▶ omarchy-dictation ──▶ duckvox ──▶ parec ──▶ VAD ──▶ wav
+                                         ├──▶ tinyasr (in-process, default)
                                          └──▶ sherpa-onnx (SenseVoice)
                                               └──▶ TextPipeline ──▶ wtype
 ```
@@ -85,7 +86,8 @@ The pieces, and why each is shaped the way it is:
 | Module | Responsibility |
 | --- | --- |
 | `src/recorder.cpp` | Captures raw 16 kHz mono from `parec`, computes RMS over 20 ms windows, and ends a take on trailing silence, at max length, or on release. |
-| `src/engine.cpp` | Owns the SenseVoice model and the `sherpa-onnx-offline` process; parses its JSON result, keeps download progress byte-accurate. |
+| `src/engine.cpp` | Owns the model catalog (tinyasr + SenseVoice), download/extract with byte-accurate progress, and the `sherpa-onnx-offline` process for SenseVoice. |
+| `src/tinyasr_engine.cpp` | The tinyasr backend: per-language model cache, language auto-detect (`tinylid`), streaming recognition via the C ABI, and WAV reading. Links only when built with `TINYASR_DIR`. |
 | `src/textpipeline.cpp` | Applies the hot-word dictionary longest-first, then punctuation style (full-width `，。` or half-width `, .`). |
 | `src/inserter.cpp` | Types the text with `wtype -s 1000` (slow enough for apps to keep up), falls back to `wl-copy`. |
 | `src/backend.cpp` | The state machine the UI binds to: idle → listening → processing → done, plus history and errors. |
@@ -168,15 +170,28 @@ of it, and is what the Omarchy adapter drives.
 ## Building from source
 
 ```sh
-bin/build     # debug build, binary at build/duckvox
-bin/test      # 12 unit tests
-bin/install   # Arch package + install, so it appears in the launcher
+bin/build             # debug build, binary at build/duckvox (sherpa-onnx only)
+bin/build-tinyasr.sh  # same, with tinyasr enabled (needs cargo)
+bin/test              # unit tests
+bin/install           # Arch package + install, so it appears in the launcher
 ```
 
 Dependencies: `qt6-base` `qt6-declarative` `qt6-wayland` `libpulse` (for
 `parec`) `wtype` `wl-clipboard` `curl`. The package also installs
 `sherpa-onnx-offline` (a 35 MB static build); the model is fetched separately on
 first run.
+
+### tinyasr
+
+[tinyasr](https://github.com/dkaraush/tinyasr) is a ~35 MB-per-language int4
+Zipformer that runs **in-process** through a C ABI (no subprocess, no ONNX
+Runtime), with built-in VAD, punctuation and a language identifier. A plain
+`bin/build` does not include it — the binary then offers SenseVoice only, as
+before. `bin/build-tinyasr.sh` clones tinyasr next to vox, builds
+`libtinyasr.a` with cargo, and passes `TINYASR_DIR` to qmake; point
+`TINYASR_DIR` at an existing checkout to skip the clone. Each language package
+(`zh`, `en`, `ja`, `ko`, `yue`) is a separate ~35 MB download on first use,
+shared `silero_vad.onnx` + `tinylid.bin` included once.
 
 Recognition notes, for anyone comparing against other SenseVoice builds:
 

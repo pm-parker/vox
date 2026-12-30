@@ -6,6 +6,9 @@
 #include <QTimer>
 #include <QVariantList>
 
+#include "modelids.h"
+#include "tinyasr_engine.h"
+
 // The recognition engine: SenseVoice (zh/en/ja/ko/yue) run through the
 // official sherpa-onnx-offline binary, downloaded once on explicit request
 // (~230 MB with byte-accurate progress) and cached under
@@ -27,8 +30,14 @@ struct ModelSpec {
     QString modelFile;   // the onnx weights inside dirName
     QString tokensFile;  // tokens.txt inside dirName
     qint64 bytes;        // approximate download size, for progress
-    QString kind;        // "sense-voice" | "paraformer" | "transducer"
+    QString kind;        // "sense-voice" | "paraformer" | "transducer" | "tinyasr"
     QStringList flags;   // engine flags before the wav argument
+    // tinyasr only: the language code (== the .tzf stem) and the file the
+    // archive decompresses to, under <models>/tinyasr/. Other kinds leave
+    // these empty and use dirName/modelFile above.
+    QString lang;
+    QString fileName;
+    bool compressed = false; // archive is .gz (gunzip, not tar)
 };
 
 class Engine : public QObject {
@@ -50,7 +59,7 @@ public:
 
     QString phase() const { return m_phase; }
     int progress() const { return m_progress; }
-    bool busy() const { return m_busy; }
+    bool busy() const;
     QString error() const { return m_error; }
     QString model() const { return m_model; }
     QVariantList models() const { return catalog(); }
@@ -67,6 +76,8 @@ public:
 
     // Runs the wav through the selected model. Emits transcribed(text) —
     // already punctuated where the model does it — or failed(message).
+    // A tinyasr model goes through TinyasrEngine (in-process); everything
+    // else spawns sherpa-onnx-offline.
     void transcribe(const QString &wavPath, const QString &language, bool useItn = true);
 
 public slots:
@@ -85,10 +96,17 @@ private:
     void finishDownload();
     void finishExtraction(bool ok);
     void pollProgress();
+    // tinyasr: the archive is .gz, so "extraction" is gunzip into
+    // <models>/tinyasr/<fileName>; shared files (VAD, tinylid) are fetched
+    // the same way on demand. Returns false and sets m_error on failure.
+    bool finishGzip();
+    void fetchShared();
+    QString targetPath(const ModelSpec &s) const;
+    void connectTinyasr();
 
     QString m_dir;
     QString m_bin;
-    QString m_model = "sense-voice";
+    QString m_model = VOX_DEFAULT_MODEL;
     QString m_phase = "not-installed";
     QString m_error;
     int m_progress = 0;
@@ -99,4 +117,10 @@ private:
     QProcess m_unpacker; // tar, run async so the GUI never blocks on extraction
     QTimer m_progressTimer;
     QTimer m_watchdog;
+    TinyasrEngine *m_tinyasr = nullptr; // created in connectTinyasr() when VOX_TINYASR
+    // tinyasr shared-file fetch queue (VAD, tinylid), drained one at a time
+    // through m_fetch after a package's own .gz is unpacked.
+    QVector<TinyasrEngine::SharedSpec> m_sharedQueue;
+    QString m_sharedTarget;
+    void unpackShared();
 };
