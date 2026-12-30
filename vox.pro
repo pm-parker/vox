@@ -21,6 +21,7 @@ SOURCES += \
     src/store.cpp \
     src/recorder.cpp \
     src/engine.cpp \
+    src/tinyasr_engine.cpp \
     src/inserter.cpp \
     src/textpipeline.cpp \
     src/controlserver.cpp \
@@ -34,6 +35,7 @@ HEADERS += \
     src/store.h \
     src/recorder.h \
     src/engine.h \
+    src/tinyasr_engine.h \
     src/inserter.h \
     src/textpipeline.h \
     src/controlserver.h \
@@ -41,3 +43,25 @@ HEADERS += \
     src/trayicon.h
 
 RESOURCES += src/resources.qrc
+
+# tinyasr (in-process int4 Zipformer recognition, C ABI static library).
+# Opt-in: pass TINYASR_DIR=<path to a tinyasr checkout> to qmake. The
+# tinyasr_engine.cpp source is always compiled (it holds the pure helpers
+# — catalog, paths, WAV reader, text joining — that engine.cpp links in
+# either mode); VOX_TINYASR only switches on the libtinyasr calls inside
+# it. Without it the build is the sherpa-onnx-only binary that CI produces
+# (no Rust toolchain needed) and the "tinyasr" catalog entries are absent.
+# bin/build and pkgbuild pass it; see bin/build-tinyasr.sh for how the
+# static library is produced.
+#   qmake6 TINYASR_DIR=../tinyasr vox.pro
+# The library has no dependencies of its own (empty [dependencies]); the
+# libc flags are what its pthread/dl/m references need.
+TINYASR_LIB = $$clean_path($$TINYASR_DIR/target/release)
+exists($$TINYASR_LIB/libtinyasr.a) {
+    DEFINES += VOX_TINYASR=1
+    INCLUDEPATH += $$clean_path($$TINYASR_DIR/include)
+    LIBS += -L$$TINYASR_LIB -ltinyasr -lpthread -ldl -lm
+    message("tinyasr: enabled ($$TINYASR_LIB)")
+} else {
+    message("tinyasr: not found under TINYASR_DIR=$$TINYASR_DIR — building sherpa-onnx only")
+}
